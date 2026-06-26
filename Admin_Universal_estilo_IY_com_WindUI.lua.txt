@@ -1,118 +1,548 @@
 --[[
-    Script Name: IY-WindUI Universal
-    Description: Universal command console (Infinite Yield-like) with a WindUI-styled control window. 
-                 Works across most games with client-side features (fly, noclip, esp, infjump, speed, etc.).
-    Target Executor: Universal (Delta/Fluxus/KRNL/Synapse-compatible core APIs only)
+Script Name: BF Auto Quest + Auto Farm (Wind UI Compatible)
+Description: Universal executor-safe Auto Farm and Auto Quest helper for Blox Fruits. Attempts to use Wind UI; falls back to a custom UI if unavailable.
+Target Executor: Universal (Delta/Fluxus/Synapse/KRNL/others)
+Notes:
+- Safe checks for services/objects, robust error handling, UI protection for executors.
+- AutoQuest supports common early-game quests (Bandit/Jungle/Pirate/Desert/Snow). AutoFarm works generically without quests.
+- If Wind UI fails to load, a minimal in-house UI is used.
+]]
 
-    Notes:
-    - No remote HTTP dependencies; embedded lightweight "WindUI-style" UI is used as a fallback.
-    - All risky operations are pcalls; services and characters are validated and waited for.
-    - Toggle console with semicolon (;) key. Toggle window with RightShift.
---]]
 
 local success, err = pcall(function()
-
-    --//========================\\--
-    --||        Services        ||--
-    --\\========================//--
-
-    local function safeGetService(name)
-        local ok, svc = pcall(function()
-            return game:GetService(name)
-        end)
-        if ok then
+    --// services
+    local function getService(name)
+        local ok, svc = pcall(function() return game:GetService(name) end)
+        if ok and svc then
             return svc
         end
         return nil
     end
 
-    local Players = safeGetService("Players")
-    local RunService = safeGetService("RunService")
-    local UserInputService = safeGetService("UserInputService")
-    local TweenService = safeGetService("TweenService")
-    local StarterGui = safeGetService("StarterGui")
-    local TeleportService = safeGetService("TeleportService")
-    local ContextActionService = safeGetService("ContextActionService")
-    local ReplicatedStorage = safeGetService("ReplicatedStorage")
-    local Lighting = safeGetService("Lighting")
-    local CoreGui = safeGetService("CoreGui")
+    local Players = getService("Players")
+    local ReplicatedStorage = getService("ReplicatedStorage")
+    local RunService = getService("RunService")
+    local TweenService = getService("TweenService")
+    local HttpService = getService("HttpService")
+    local UserInputService = getService("UserInputService")
+    local CoreGui = getService("CoreGui")
+    local StarterGui = getService("StarterGui")
+    local Lighting = getService("Lighting")
+    local PathfindingService = getService("PathfindingService")
+    local VIM = getService("VirtualInputManager")
 
-    if not Players or not RunService or not UserInputService or not TweenService then
-        warn("[IY-WindUI Universal] Critical services missing. Aborting.")
+    if not Players or not ReplicatedStorage or not RunService then
+        warn("[BF Auto] Required services missing.")
         return
     end
 
     local LocalPlayer = Players.LocalPlayer
     if not LocalPlayer then
-        -- In rare cases LocalPlayer can be nil briefly; yield to wait
-        local t0 = os.clock()
-        repeat
-            task.wait(0.1)
-            LocalPlayer = Players.LocalPlayer
-        until LocalPlayer or (os.clock() - t0) > 10
+        LocalPlayer = Players:WaitForChild("LocalPlayer", 10)
     end
     if not LocalPlayer then
-        warn("[IY-WindUI Universal] LocalPlayer not found. Aborting.")
+        warn("[BF Auto] LocalPlayer not found.")
         return
     end
 
-    --//========================\\--
-    --||         Config         ||--
-    --\\========================//--
+    local placeId = tonumber(game.PlaceId) or 0
+    local validBF = (placeId == 2753915549) or (placeId == 4442272183) or (placeId == 7449423635)
+    if not validBF then
+        warn("[BF Auto] This script is intended for Blox Fruits only.")
+        -- Continue anyway; will try to run generic logic.
+    end
 
-    local CONFIG = {
-        ScriptName = "IY-WindUI Universal",
-        ConsoleKey = Enum.KeyCode.Semicolon,
-        WindowToggleKey = Enum.KeyCode.RightShift,
-        Theme = {
-            BG = Color3.fromRGB(18, 18, 18),
-            Panel = Color3.fromRGB(25, 25, 25),
-            Primary = Color3.fromRGB(35, 35, 35),
-            Accent = Color3.fromRGB(96, 165, 250),
-            Text = Color3.fromRGB(230, 230, 230),
-            SubText = Color3.fromRGB(170, 170, 170),
-            Green = Color3.fromRGB(80, 200, 120),
-            Red = Color3.fromRGB(220, 90, 90),
-            Yellow = Color3.fromRGB(240, 200, 120)
-        },
-        Defaults = {
-            FlySpeed = 60,
-            WalkSpeed = 16,
-            JumpPower = 50,
-            FieldOfView = 70,
-        }
+    --// config (default)
+    local Config = {
+        AutoFarm = false,
+        AutoQuest = true,
+        UseNearestMob = true,
+        SelectedMob = "",
+        PreferredWeapon = "Auto", -- "Auto" selects first available Combat/Melee/Sword
+        SafeY = 3.5, -- offset above enemy
+        AttackInterval = 0.1,
+        RepathInterval = 0.5,
+        QuestRetryInterval = 10,
+        StopWhenLowHealth = true,
+        LowHealthThreshold = 0.25, -- 25%
+        Noclip = true,
+        BringMob = false, -- disabled by default (not used)
+        StatusText = "",
     }
 
-    --//========================\\--
-    --||        Utilities       ||--
-    --\\========================//--
-
-    local Connections = {}
-    local Toggles = {
-        Fly = false,
-        Noclip = false,
-        InfJump = false,
-        ESP = false,
-        AntiAFK = true,
+    -- Supported early quests mapping (enemy name -> quest info)
+    -- Note: Only common early-game quests are included, to avoid wrong remote calls.
+    local QUEST_MAP = {
+        ["Bandit"] = { quest = "BanditQuest1", task = 1, min = 1, max = 15 },
+        ["Monkey"] = { quest = "JungleQuest", task = 1, min = 10, max = 20 },
+        ["Gorilla"] = { quest = "JungleQuest", task = 2, min = 15, max = 35 },
+        ["Pirate"] = { quest = "BuggyQuest1", task = 1, min = 30, max = 60 },
+        ["Brute"] = { quest = "BuggyQuest1", task = 2, min = 55, max = 75 },
+        ["Desert Bandit"] = { quest = "DesertQuest", task = 1, min = 60, max = 90 },
+        ["Desert Officer"] = { quest = "DesertQuest", task = 2, min = 90, max = 120 },
+        ["Snow Bandit"] = { quest = "SnowQuest", task = 1, min = 90, max = 110 },
+        ["Snowman"] = { quest = "SnowQuest", task = 2, min = 100, max = 130 },
     }
 
-    local State = {
-        FlySpeed = CONFIG.Defaults.FlySpeed,
-        TargetWalkSpeed = CONFIG.Defaults.WalkSpeed,
-        TargetJumpPower = CONFIG.Defaults.JumpPower,
-        TargetFOV = CONFIG.Defaults.FieldOfView,
-        UIVisible = true
-    }
+    --// utilities
+    local function safeWaitForChild(obj, name, timeout)
+        if obj and name then
+            local ok, res = pcall(function()
+                return obj:WaitForChild(name, timeout or 10)
+            end)
+            if ok then return res end
+        end
+        return nil
+    end
 
-    local function protectGui(gui)
-        -- Use gethui or syn.protect_gui when available, else CoreGui
-        local parented = false
+    local function getCharacter(plr)
+        local p = plr or LocalPlayer
+        if not p then return nil end
+        local char = p.Character
+        if not char then
+            p.CharacterAdded:Wait()
+            char = p.Character
+        end
+        return char
+    end
+
+    local function getHumanoid(char)
+        local c = char or getCharacter()
+        if not c then return nil end
+        local hum = safeWaitForChild(c, "Humanoid", 5)
+        return hum
+    end
+
+    local function getRoot(char)
+        local c = char or getCharacter()
+        if not c then return nil end
+        local hrp = safeWaitForChild(c, "HumanoidRootPart", 5)
+        return hrp
+    end
+
+    local function protect_gui(ui)
+        if not ui or not ui:IsA("Instance") then return end
         local ok, gethuiFn = pcall(function() return gethui end)
+        local ok2, synprot = pcall(function() return syn and syn.protect_gui end)
         if ok and type(gethuiFn) == "function" then
-            local ok2, dest = pcall(function() return gethui() end)
-            if ok2 and dest and dest.Parent then
-                gui.Parent = dest
-                parented = true
+            pcall(function()
+                ui.Parent = gethui()
+            end)
+        elseif ok2 and type(synprot) == "function" then
+            pcall(function()
+                syn.protect_gui(ui)
+                ui.Parent = CoreGui
+            end)
+        else
+            ui.Parent = CoreGui
+        end
+    end
+
+    local function toast(msg)
+        if StarterGui and typeof(StarterGui.SetCore) == "function" then
+            pcall(function()
+                StarterGui:SetCore("SendNotification", {
+                    Title = "BF Auto",
+                    Text = tostring(msg),
+                    Duration = 3
+                })
+            end)
+        end
+    end
+
+    local function getPlayerLevel()
+        local dataFolder = LocalPlayer and LocalPlayer:FindFirstChild("Data")
+        if dataFolder then
+            local levelVal = dataFolder:FindFirstChild("Level")
+            if levelVal and levelVal.Value then
+                return tonumber(levelVal.Value) or 1
+            end
+        end
+        -- Fallback: try leaderstats
+        local ls = LocalPlayer:FindFirstChild("leaderstats")
+        if ls then
+            for _, v in ipairs(ls:GetChildren()) do
+                if string.lower(v.Name) == "level" and v.Value then
+                    return tonumber(v.Value) or 1
+                end
+            end
+        end
+        return 1
+    end
+
+    local function findEnemiesFolder()
+        local ws = workspace or getService("Workspace")
+        if not ws then return nil end
+        local enemies = ws:FindFirstChild("Enemies") or safeWaitForChild(ws, "Enemies", 5)
+        return enemies
+    end
+
+    local function isAlive(hum)
+        return hum and hum.Health and hum.Health > 0 and hum.Parent ~= nil
+    end
+
+    local function toolIsUsable(tool)
+        if not tool or tool.ClassName ~= "Tool" then return false end
+        -- Exclude non-combat tools if known
+        local name = tostring(tool.Name or "")
+        local lowers = string.lower(name)
+        if string.find(lowers, "gun") then
+            return false
+        end
+        -- Prefer melee/sword/combat
+        if string.find(lowers, "sword") or string.find(lowers, "melee") or string.find(lowers, "combat") then
+            return true
+        end
+        -- Otherwise allow tool; may still be a weapon
+        return true
+    end
+
+    local function getBestToolName()
+        local backpack = LocalPlayer:FindFirstChild("Backpack")
+        local char = LocalPlayer.Character
+        if not backpack then return nil end
+
+        -- Priority: Sword > Melee > Combat > anything
+        local candidates = {}
+        for _, t in ipairs(backpack:GetChildren()) do
+            if toolIsUsable(t) then
+                table.insert(candidates, t.Name)
+            end
+        end
+        -- Include equipped tool if any
+        if char then
+            for _, t in ipairs(char:GetChildren()) do
+                if t:IsA("Tool") and toolIsUsable(t) then
+                    table.insert(candidates, 1, t.Name)
+                end
+            end
+        end
+
+        local function findBy(sub)
+            for _, n in ipairs(candidates) do
+                if string.find(string.lower(n), sub) then
+                    return n
+                end
+            end
+            return nil
+        end
+
+        local sword = findBy("sword")
+        if sword then return sword end
+        local melee = findBy("melee")
+        if melee then return melee end
+        local combat = findBy("combat")
+        if combat then return combat end
+        return candidates[1]
+    end
+
+    local function equipToolByName(name)
+        if not name or name == "" then return nil end
+        local char = LocalPlayer.Character
+        local backpack = LocalPlayer:FindFirstChild("Backpack")
+        if not backpack then return nil end
+
+        -- If already equipped
+        if char then
+            for _, t in ipairs(char:GetChildren()) do
+                if t:IsA("Tool") and t.Name == name then
+                    return t
+                end
+            end
+        end
+
+        local tool = backpack:FindFirstChild(name)
+        if tool and char then
+            tool.Parent = char
+            return tool
+        end
+        return nil
+    end
+
+    local function getEquippedTool()
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        for _, t in ipairs(char:GetChildren()) do
+            if t:IsA("Tool") and toolIsUsable(t) then
+                return t
+            end
+        end
+        return nil
+    end
+
+    local function getDistance(a, b)
+        if not a or not b then return math.huge end
+        local av = a.Position or a
+        local bv = b.Position or b
+        return (av - bv).Magnitude
+    end
+
+    local function getNearestEnemy(filterName)
+        local enemiesFolder = findEnemiesFolder()
+        local char = LocalPlayer.Character
+        local hrp = getRoot(char)
+        if not enemiesFolder or not hrp then return nil end
+
+        local nearest = nil
+        local nearestDist = math.huge
+
+        for _, model in ipairs(enemiesFolder:GetChildren()) do
+            if model and model:IsA("Model") and model.Parent == enemiesFolder then
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                local hrpEnemy = model:FindFirstChild("HumanoidRootPart")
+                if hum and hrpEnemy and isAlive(hum) then
+                    if (not filterName) or (tostring(model.Name) == tostring(filterName)) then
+                        local dist = getDistance(hrp.Position, hrpEnemy.Position)
+                        if dist < nearestDist then
+                            nearest = model
+                            nearestDist = dist
+                        end
+                    end
+                end
+            end
+        end
+
+        return nearest
+    end
+
+    local function moveToTarget(targetModel)
+        local char = LocalPlayer.Character
+        local hum = getHumanoid(char)
+        local hrp = getRoot(char)
+        if not char or not hum or not hrp or not targetModel then return end
+        local targetHRP = targetModel:FindFirstChild("HumanoidRootPart")
+        local targetHum = targetModel:FindFirstChildOfClass("Humanoid")
+        if not targetHRP or not targetHum or not isAlive(targetHum) then return end
+
+        -- Position slightly above/behind target to reduce hits taken
+        local offset = Vector3.new(0, Config.SafeY, 2)
+        local newCF = CFrame.new(targetHRP.Position + offset, targetHRP.Position)
+        -- Direct set for responsiveness
+        hrp.CFrame = newCF
+    end
+
+    local lastQuestAttempt = 0
+    local function attemptStartQuestForEnemy(enemyName)
+        if not Config.AutoQuest then return end
+        if not enemyName or enemyName == "" then return end
+        local now = tick()
+        if now - lastQuestAttempt < (Config.QuestRetryInterval or 10) then return end
+        lastQuestAttempt = now
+
+        local info = QUEST_MAP[enemyName]
+        if not info then return end
+        local remotes = safeWaitForChild(ReplicatedStorage, "Remotes", 5)
+        if not remotes then return end
+        local CommF = remotes:FindFirstChild("CommF_")
+        if not CommF or not CommF.InvokeServer then return end
+
+        local args = {"StartQuest", info.quest, tonumber(info.task) or 1}
+        local ok, res = pcall(function()
+            return CommF:InvokeServer(unpack(args))
+        end)
+        if ok then
+            -- Optionally set spawn point to current island (attempted once per while)
+            -- pcall(function() CommF:InvokeServer("SetSpawnPoint") end)
+        else
+            -- Silently ignore errors to keep farming
+        end
+    end
+
+    local function lowHealth()
+        local hum = getHumanoid(LocalPlayer.Character)
+        if not hum then return false end
+        local ratio = 0
+        if hum.MaxHealth and hum.MaxHealth > 0 then
+            ratio = hum.Health / hum.MaxHealth
+        end
+        return Config.StopWhenLowHealth and (ratio > 0 and ratio <= (Config.LowHealthThreshold or 0.25))
+    end
+
+    local NoclipConn = nil
+    local function setNoclip(enabled)
+        if enabled and not NoclipConn then
+            NoclipConn = RunService.Stepped:Connect(function()
+                local char = LocalPlayer.Character
+                if not char then return end
+                for _, part in ipairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        part.CanCollide = false
+                    end
+                end
+            end)
+        elseif (not enabled) and NoclipConn then
+            NoclipConn:Disconnect()
+            NoclipConn = nil
+        end
+    end
+
+    local function formatStatus()
+        return string.format(
+            "AF:%s AQ:%s Mob:%s Wep:%s",
+            tostring(Config.AutoFarm and "ON" or "OFF"),
+            tostring(Config.AutoQuest and "ON" or "OFF"),
+            (Config.UseNearestMob and "Nearest" or (Config.SelectedMob ~= "" and Config.SelectedMob or "Any")),
+            tostring(Config.PreferredWeapon)
+        )
+    end
+
+    --// UI (Wind UI attempt + fallback)
+    local UI = {}
+    UI.Objects = {}
+    UI.UsingWind = false
+    UI.StatusLabel = nil
+
+    local function createFallbackUI()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "BF_Auto_WindFallback"
+        protect_gui(sg)
+
+        local frame = Instance.new("Frame")
+        frame.Name = "Main"
+        frame.Size = UDim2.new(0, 300, 0, 210)
+        frame.Position = UDim2.new(0, 20, 0, 200)
+        frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+        frame.BorderSizePixel = 0
+        frame.Parent = sg
+
+        local uiCorner = Instance.new("UICorner", frame)
+        uiCorner.CornerRadius = UDim.new(0, 8)
+
+        local title = Instance.new("TextLabel")
+        title.Size = UDim2.new(1, -10, 0, 28)
+        title.Position = UDim2.new(0, 10, 0, 6)
+        title.BackgroundTransparency = 1
+        title.Text = "Blox Fruits • Auto Farm"
+        title.TextColor3 = Color3.fromRGB(255, 255, 255)
+        title.TextXAlignment = Enum.TextXAlignment.Left
+        title.Font = Enum.Font.GothamBold
+        title.TextSize = 14
+        title.Parent = frame
+
+        local function makeToggle(text, y, default, callback)
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, -20, 0, 28)
+            btn.Position = UDim2.new(0, 10, 0, y)
+            btn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+            btn.TextColor3 = Color3.fromRGB(230, 230, 235)
+            btn.Text = (default and "[ON] " or "[OFF] ") .. text
+            btn.AutoButtonColor = false
+            btn.Font = Enum.Font.Gotham
+            btn.TextSize = 13
+            btn.Parent = frame
+            local uc = Instance.new("UICorner", btn)
+            uc.CornerRadius = UDim.new(0, 6)
+
+            local state = default
+            btn.MouseButton1Click:Connect(function()
+                state = not state
+                btn.Text = (state and "[ON] " or "[OFF] ") .. text
+                callback(state)
+            end)
+            return btn
+        end
+
+        local function makeDropdown(text, y, items, defaultIdx, callback)
+            local holder = Instance.new("Frame")
+            holder.Size = UDim2.new(1, -20, 0, 28)
+            holder.Position = UDim2.new(0, 10, 0, y)
+            holder.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+            holder.Parent = frame
+            local uc = Instance.new("UICorner", holder)
+            uc.CornerRadius = UDim.new(0, 6)
+
+            local label = Instance.new("TextLabel")
+            label.BackgroundTransparency = 1
+            label.Size = UDim2.new(0.5, -10, 1, 0)
+            label.Position = UDim2.new(0, 10, 0, 0)
+            label.Text = text
+            label.TextColor3 = Color3.fromRGB(230, 230, 235)
+            label.Font = Enum.Font.Gotham
+            label.TextSize = 13
+            label.TextXAlignment = Enum.TextXAlignment.Left
+            label.Parent = holder
+
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(0.5, -10, 1, 0)
+            btn.Position = UDim2.new(0.5, 0, 0, 0)
+            btn.BackgroundTransparency = 1
+            btn.TextColor3 = Color3.fromRGB(180, 180, 185)
+            btn.TextXAlignment = Enum.TextXAlignment.Right
+            btn.Font = Enum.Font.Gotham
+            btn.TextSize = 13
+            btn.Parent = holder
+
+            local idx = defaultIdx or 1
+            local function updateText()
+                btn.Text = tostring(items[idx] or "N/A") .. "  ▾"
+            end
+            updateText()
+
+            btn.MouseButton1Click:Connect(function()
+                idx = idx + 1
+                if idx > #items then idx = 1 end
+                updateText()
+                callback(items[idx])
+            end)
+            return holder
+        end
+
+        local function makeStatus(y)
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1, -20, 0, 22)
+            lbl.Position = UDim2.new(0, 10, 0, y)
+            lbl.BackgroundTransparency = 1
+            lbl.TextColor3 = Color3.fromRGB(130, 200, 255)
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Font = Enum.Font.Gotham
+            lbl.TextSize = 12
+            lbl.Text = "Status: Ready"
+            lbl.Parent = frame
+            return lbl
+        end
+
+        makeToggle("Auto Farm", 42, Config.AutoFarm, function(v) Config.AutoFarm = v end)
+        makeToggle("Auto Quest (if supported)", 76, Config.AutoQuest, function(v) Config.AutoQuest = v end)
+        makeToggle("Stop when low HP", 110, Config.StopWhenLowHealth, function(v) Config.StopWhenLowHealth = v end)
+
+        local weps = {"Auto"}
+        local backpack = LocalPlayer:FindFirstChild("Backpack")
+        if backpack then
+            for _, t in ipairs(backpack:GetChildren()) do
+                if t:IsA("Tool") and toolIsUsable(t) then
+                    table.insert(weps, t.Name)
+                end
+            end
+        end
+        makeDropdown("Weapon", 144, weps, 1, function(choice)
+            Config.PreferredWeapon = tostring(choice)
+        end)
+
+        local mobs = {"Nearest", "Bandit", "Monkey", "Gorilla", "Pirate", "Brute", "Desert Bandit", "Desert Officer", "Snow Bandit", "Snowman"}
+        makeDropdown("Target", 178, mobs, 1, function(choice)
+            if choice == "Nearest" then
+                Config.UseNearestMob = true
+                Config.SelectedMob = ""
+            else
+                Config.UseNearestMob = false
+                Config.SelectedMob = tostring(choice)
+            end
+        end)
+
+        local statusLabel = makeStatus(178 + 34)
+        UI.StatusLabel = statusLabel
+
+        -- Draggable
+        local dragging = false
+        local dragStart, startPos
+        frame.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                dragStart = input.Position
+                startPos = frame.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then
+                 parented = true
             end
         end
         if not parented then
